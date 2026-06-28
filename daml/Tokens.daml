@@ -1,0 +1,80 @@
+-- | Self-contained asset templates for the LiquidLedger MVP.
+--
+-- Design choice that makes atomic settlement work: every asset is
+-- @signatory issuer@ and @observer owner@ (NOT signatory owner). Because the
+-- issuer is a signatory, exercising a choice on the asset makes the issuer's
+-- authority available to the choice's consequences "for free" — so a single
+-- transaction can move an asset without the issuer being online. Transfers then
+-- need only the current owner's authority, which is what lets the marketplace
+-- settle both legs of a delivery-vs-payment atomically.
+--
+-- This module has NO dependency on the marketplace, so there is no import cycle.
+module Tokens where
+
+-- | Tokenized cash (an IOU issued by a bank/registry).
+template Cash
+  with
+    issuer : Party
+    owner  : Party
+    amount : Decimal
+  where
+    signatory issuer
+    observer owner
+    ensure amount > 0.0
+
+    -- | One-step transfer. Only the current owner's authority is required;
+    -- issuer authority rides along because issuer is a signatory.
+    choice Cash_TransferTo : ContractId Cash
+      with newOwner : Party
+      controller owner
+      do create this with owner = newOwner
+
+    -- | Lock this cash into escrow, earmarked for a specific beneficiary (the SME).
+    -- The financier calls this when placing a bid so the funds are provably reserved.
+    choice Cash_Lock : ContractId LockedCash
+      with beneficiary : Party
+      controller owner
+      do create LockedCash with issuer; owner; beneficiary; amount
+
+-- | Cash held in escrow for a bid. The beneficiary (SME) can see it — that is
+-- the financier's proof of funds — but competing financiers never can.
+template LockedCash
+  with
+    issuer      : Party
+    owner       : Party  -- the financier; gets the cash back if the bid loses
+    beneficiary : Party  -- the SME; receives the cash if the bid is accepted
+    amount      : Decimal
+  where
+    signatory issuer, owner
+    observer beneficiary
+
+    -- | Release escrow to the beneficiary (SME). Controlled by @owner@, but the
+    -- financier pre-delegates this by signing the Bid: when the SME accepts, the
+    -- Bid's stored owner-authority is what authorizes the release.
+    choice LockedCash_Release : ContractId Cash
+      controller owner
+      do create Cash with issuer; owner = beneficiary; amount
+
+    -- | Return escrow to the financier (losing/withdrawn bid).
+    choice LockedCash_Unlock : ContractId Cash
+      controller owner
+      do create Cash with issuer; owner; amount
+
+-- | A tokenized unpaid invoice (receivable), owned by the SME until financed.
+template Invoice
+  with
+    issuer    : Party   -- registry / obligor that vouches for the receivable
+    owner     : Party   -- current holder: SME, then the winning financier
+    debtor    : Text    -- the company that owes the money (informational)
+    invoiceId : Text
+    faceValue : Decimal
+    dueDate   : Date
+  where
+    signatory issuer
+    observer owner
+    ensure faceValue > 0.0
+
+    choice Invoice_TransferTo : ContractId Invoice
+      with newOwner : Party
+      controller owner
+      do create this with owner = newOwner

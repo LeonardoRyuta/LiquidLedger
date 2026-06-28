@@ -1,0 +1,60 @@
+-- | The confidential invoice-financing marketplace.
+--
+-- The whole privacy story lives in the stakeholder declarations:
+--
+--   * 'InvoiceListing' is @signatory sme@ only — no financiers are observers,
+--     so the *set of bidders* and the fact that a winner exists never leak.
+--   * Each 'Bid' is a separate contract with stakeholders @{bidder, sme}@ ONLY.
+--     Canton delivers a contract only to its stakeholders, so financier B is
+--     never a witness/informee of financier A's bid. That is the sealed-bid
+--     guarantee — enforced by the network, not by application code.
+--
+-- Settlement is atomic delivery-vs-payment: 'Bid_Accept' moves the invoice to
+-- the financier AND releases the escrowed cash to the SME in a single
+-- transaction, so neither side can renege.
+module Marketplace where
+
+import Tokens
+
+-- | An SME's public-to-no-one listing of a tokenized invoice it wants financed.
+-- Financiers learn the listing/contract id off-ledger (or via explicit
+-- disclosure); they do not need to be on-ledger observers to bid.
+template InvoiceListing
+  with
+    sme        : Party
+    invoiceCid : ContractId Invoice
+    faceValue  : Decimal
+    minPrice   : Decimal  -- reserve price the SME will accept
+  where
+    signatory sme
+
+-- | A sealed bid. Stakeholders are exactly @{bidder, sme}@.
+template Bid
+  with
+    bidder        : Party
+    sme           : Party
+    listingCid    : ContractId InvoiceListing
+    offerPrice    : Decimal
+    lockedCashCid : ContractId LockedCash
+  where
+    signatory bidder
+    observer sme
+
+    -- | SME accepts this bid. In ONE transaction:
+    --   1. transfer the invoice  SME -> financier
+    --   2. release escrowed cash financier -> SME
+    --   3. close the listing
+    -- All-or-nothing: if any leg fails, none happen.
+    choice Bid_Accept : (ContractId Invoice, ContractId Cash)
+      controller sme
+      do
+        listing    <- fetch listingCid
+        newInvoice <- exercise listing.invoiceCid Invoice_TransferTo with newOwner = bidder
+        cashToSme  <- exercise lockedCashCid LockedCash_Release
+        archive listingCid
+        pure (newInvoice, cashToSme)
+
+    -- | Financier withdraws its bid and reclaims the escrowed cash.
+    choice Bid_Withdraw : ContractId Cash
+      controller bidder
+      do exercise lockedCashCid LockedCash_Unlock

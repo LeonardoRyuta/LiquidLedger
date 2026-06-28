@@ -1,0 +1,22 @@
+# Daml build artifacts
+.daml/
+*.dar
+dist/
+
+# Logs / scratch
+*.log
+.DS_Store
+
+# Node / frontend
+node_modules/
+frontend/dist/
+
+# Generated per-run (contains dev party ids + tokens + WSL IP)
+frontend/public/ledger-config.json
+frontend/.env.local
+
+# Temp render artifacts from PDF export
+pitch/_*.png
+
+scripts/
+pitch/

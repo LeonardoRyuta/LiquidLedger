@@ -1,0 +1,125 @@
+-- | Daml Script tests that PROVE the two claims the pitch rests on:
+--   * privacy  — a losing financier cannot see a rival's bid, ever;
+--   * atomicity — settlement moves both legs or neither.
+--
+-- Run:  daml test          (headless, asserts everything below)
+-- Demo: daml start         (runs `initialize`, then open the Navigator/your UI)
+module Tests where
+
+import Daml.Script
+import DA.Date (date, Month(Jul))
+import DA.Assert ((===))
+import Tokens
+import Marketplace
+
+-- Parties used across the scenario.
+data Parties = Parties
+  with
+    bank     : Party  -- cash issuer
+    registry : Party  -- invoice issuer / obligor registry
+    sme      : Party  -- the small business seeking financing
+    finA     : Party  -- financier A
+    finB     : Party  -- financier B
+
+allocateParties : Script Parties
+allocateParties = do
+  bank     <- allocateParty "Bank"
+  registry <- allocateParty "Registry"
+  sme      <- allocateParty "SME"
+  finA     <- allocateParty "FinancierA"
+  finB     <- allocateParty "FinancierB"
+  pure Parties with bank; registry; sme; finA; finB
+
+-- | Issue an invoice to the SME and list it; fund both financiers with cash.
+seed : Parties -> Script (ContractId InvoiceListing, ContractId Cash, ContractId Cash)
+seed Parties{..} = do
+  invoice <- submit registry do
+    createCmd Invoice with
+      issuer = registry; owner = sme
+      debtor = "BigCorp Ltd"; invoiceId = "INV-001"
+      faceValue = 100000.0; dueDate = date 2026 Jul 31
+
+  listing <- submit sme do
+    createCmd InvoiceListing with
+      sme; invoiceCid = invoice; faceValue = 100000.0; minPrice = 90000.0
+
+  cashA <- submit bank do createCmd Cash with issuer = bank; owner = finA; amount = 96000.0
+  cashB <- submit bank do createCmd Cash with issuer = bank; owner = finB; amount = 94000.0
+  pure (listing, cashA, cashB)
+
+-- | Place a sealed bid: first lock the cash into escrow (proof of funds the SME
+-- can see, rivals cannot), then create the Bid referencing it. Two transactions
+-- because Daml Script's `Commands` is Applicative-only (a later command can't
+-- depend on an earlier one's result in a single submit). The escrow exists
+-- first, so funds are reserved before the bid is visible.
+placeBid : Party -> Party -> ContractId InvoiceListing -> ContractId Cash -> Decimal
+          -> Script (ContractId Bid)
+placeBid bidder sme listing cash price = do
+  locked <- submit bidder do exerciseCmd cash (Cash_Lock with beneficiary = sme)
+  submit bidder do
+    createCmd Bid with bidder; sme; listingCid = listing; offerPrice = price; lockedCashCid = locked
+
+-- | THE headline test: privacy + atomic settlement end to end.
+testHappyPath : Script ()
+testHappyPath = do
+  p@Parties{..} <- allocateParties
+  (listing, cashA, cashB) <- seed p
+
+  bidA <- placeBid finA sme listing cashA 96000.0
+  bidB <- placeBid finB sme listing cashB 94000.0
+
+  -- PRIVACY: financier B can only ever see its own bid; A's is invisible.
+  bidsSeenByB <- query @Bid finB
+  assertMsg "B sees exactly one bid" (length bidsSeenByB == 1)
+  assertMsg "B must not see A's bid" (all (\b -> b.bidder == finB) (map snd bidsSeenByB))
+
+  -- The SME, by contrast, sees both sealed bids and can compare them.
+  bidsSeenBySme <- query @Bid sme
+  length bidsSeenBySme === 2
+
+  -- SETTLEMENT: SME accepts the better (higher) offer, A at 96k.
+  _ <- submit sme do exerciseCmd bidA Bid_Accept
+
+  -- Atomic result: A owns the invoice, SME holds A's 96k cash.
+  invForA <- query @Invoice finA
+  assertMsg "Financier A now owns the invoice" (any (\i -> i.invoiceId == "INV-001") (map snd invForA))
+  cashForSme <- query @Cash sme
+  assertMsg "SME received exactly 96k" (any (\c -> c.amount == 96000.0) (map snd cashForSme))
+
+  -- The losing financier reclaims its escrow; nothing leaked, nothing lost.
+  _ <- submit finB do exerciseCmd bidB Bid_Withdraw
+  cashForB <- query @Cash finB
+  assertMsg "Financier B got its 94k back" (any (\c -> c.amount == 94000.0) (map snd cashForB))
+  pure ()
+
+-- | ATOMICITY (abort path): once the listing is closed by accepting A, accepting
+-- B must fail wholesale — no half-settled state is possible.
+testNoDoubleSettle : Script ()
+testNoDoubleSettle = do
+  p@Parties{..} <- allocateParties
+  (listing, cashA, cashB) <- seed p
+  bidA <- placeBid finA sme listing cashA 96000.0
+  bidB <- placeBid finB sme listing cashB 94000.0
+  _ <- submit sme do exerciseCmd bidA Bid_Accept
+  -- Listing is gone; Bid_Accept on B fetches it and the whole transaction aborts.
+  submitMustFail sme do exerciseCmd bidB Bid_Accept
+  pure ()
+
+-- | Entry point for `daml start` / the UI demo. Seeds a listing plus free cash
+-- for each financier, but NO bids — so you place the sealed bids live in the UI
+-- (the whole point of the demo) and watch that rivals can't see each other.
+initialize : Script ()
+initialize = do
+  Parties{..} <- allocateParties
+  invoice <- submit registry do
+    createCmd Invoice with
+      issuer = registry; owner = sme
+      debtor = "BigCorp Ltd"; invoiceId = "INV-001"
+      faceValue = 100000.0; dueDate = date 2026 Jul 31
+  _ <- submit sme do
+    createCmd InvoiceListing with
+      sme; invoiceCid = invoice; faceValue = 100000.0; minPrice = 90000.0
+  -- Free cash each financier can lock into a bid from the UI.
+  _ <- submit bank do createCmd Cash with issuer = bank; owner = finA; amount = 96000.0
+  _ <- submit bank do createCmd Cash with issuer = bank; owner = finB; amount = 94000.0
+  pure ()

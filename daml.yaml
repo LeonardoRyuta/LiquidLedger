@@ -1,0 +1,17 @@
+# LiquidLedger — Daml project config
+#
+# Local dev/test/demo runs on the open-source Daml SDK 2.10.4 (lightweight
+# sandbox + JSON API + Navigator), which is what `daml build`/`daml test`/
+# `daml start` use here. The contract logic is identical to what you deploy on
+# Canton 3.4 via the Canton Quickstart (CNQS): to target that, bump sdk-version
+# to 3.4.11 and build inside CNQS. The features used here (templates, choices,
+# signatory/observer, Daml Script) are common to both lines.
+sdk-version: 2.10.4
+name: liquidledger
+version: 1.0.0
+source: daml
+init-script: Tests:initialize
+dependencies:
+  - daml-prim
+  - daml-stdlib
+  - daml-script
